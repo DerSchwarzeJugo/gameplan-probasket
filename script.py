@@ -93,12 +93,17 @@ def createGoogleCalendar(league=None):
 def fetchEvents(calendar):
     try:
         service = getGoogleService()
-        events_result = service.events().list(calendarId=calendar['googleCalendarId'], maxResults=500, singleEvents=True, orderBy="startTime").execute()
-        events = events_result.get("items", [])
+        events = []
+        pageToken = None
+        while True:
+            events_result = service.events().list(calendarId=calendar['googleCalendarId'], maxResults=2500, singleEvents=True, orderBy="startTime", pageToken=pageToken).execute()
+            events.extend(events_result.get("items", []))
+            pageToken = events_result.get("nextPageToken")
+            if not pageToken:
+                break
 
         if not events:
             logging.info(f"No events found for calendar {calendar['league']}")
-            return
 
         return events
 
@@ -201,12 +206,14 @@ def bulkUpdateEvents(games, case='update', clubCalendarId=None):
 
 def fetchCalendarEvents(loadedCalendars):
     allEvents = []
+    fetchedCalendarIds = set()
     for calendar in loadedCalendars:
         events = fetchEvents(calendar)
         if events != None:
             allEvents.extend(events)
+            fetchedCalendarIds.add(calendar['googleCalendarId'])
 
-    return allEvents
+    return allEvents, fetchedCalendarIds
 
 def shareCalendars():
     creds = authenticate()
@@ -321,7 +328,7 @@ def updateGames(club=None):
     url = CLUBGAMESURL
     data = {
         'actionType': 'searchGames',
-        'from': '01.07.24',
+        'from': getSeasonStart(),
         'federationId': '10',
         'clubId': club['clubId'],
         'maxResult': '500'
@@ -438,7 +445,8 @@ def updateGames(club=None):
 def checkGames():
     loadedGames = loadGames() or []
     loadedCalendars = loadCalendars() or []
-    calendarEvents = fetchCalendarEvents(loadedCalendars) or []
+    calendarEvents, fetchedCalendarIds = fetchCalendarEvents(loadedCalendars)
+    eventsById = {event['id']: event for event in calendarEvents}
     clubCalendarId = loadCalendar('isClubCalendar', 1)['googleCalendarId']
     
     createdClubGamesCount = 0
@@ -481,25 +489,29 @@ def checkGames():
 
         if game['clubCalendarEventId'] == None:
             clubGamesToCreate.append(game)
+        elif game['clubCalendarEventId'] in eventsById:
+            if not compareGame(game, eventsById[game['clubCalendarEventId']]):
+                clubGamesToUpdate.append(game)
+            else:
+                unchangedClubGamesCount += 1
+        elif clubCalendarId in fetchedCalendarIds:
+            logging.warning(f"Club-Calendar Event {game['clubCalendarEventId']} for game {game['id']} not found. Recreating event.")
+            clubGamesToCreate.append(game)
         else:
-            for event in calendarEvents:
-                if event['id'] == game['clubCalendarEventId']:
-                    if not compareGame(game, event):
-                        clubGamesToUpdate.append(game)
-                    else:
-                        unchangedClubGamesCount += 1
-                    break
+            logging.warning(f"Club-Calendar events could not be fetched. Skipping game {game['id']}.")
 
         if game['teamCalendarEventId'] == None:
             teamGamesToCreate.append(game)
+        elif game['teamCalendarEventId'] in eventsById:
+            if not compareGame(game, eventsById[game['teamCalendarEventId']]):
+                teamGamesToUpdate.append(game)
+            else:
+                unchangedTeamGamesCount += 1
+        elif game['teamCalendarId'] in fetchedCalendarIds:
+            logging.warning(f"Team-Calendar Event {game['teamCalendarEventId']} for game {game['id']} not found. Recreating event.")
+            teamGamesToCreate.append(game)
         else:
-            for event in calendarEvents:
-                if event['id'] == game['teamCalendarEventId']:
-                    if not compareGame(game, event):
-                        teamGamesToUpdate.append(game)
-                    else:
-                        unchangedTeamGamesCount += 1
-                    break
+            logging.warning(f"Team-Calendar events for league {game['league']} could not be fetched. Skipping game {game['id']}.")
 
     logging.debug(f"Club games to create: {len(clubGamesToCreate)}")
     logging.debug(f"Club games to update: {len(clubGamesToUpdate)}")
@@ -797,6 +809,12 @@ def findLeagues():
         logging.error(logMessage)
         sendNotification(CLUBNAMESHORT + ": Gameplan Error", logMessage)
         return []
+
+def getSeasonStart():
+    # Season starts on 1st of July, format: 01.07.24
+    today = datetime.date.today()
+    year = today.year if today.month >= 7 else today.year - 1
+    return datetime.date(year, 7, 1).strftime('%d.%m.%y')
 
 def compareGame(game, calendarEvent):
     gameDate = parser.parse(game['date'])
