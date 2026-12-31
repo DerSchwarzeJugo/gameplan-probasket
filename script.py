@@ -8,6 +8,7 @@ import requests
 from bs4 import BeautifulSoup
 import os
 import uuid
+import hashlib
 import sqlite3
 import logging
 from logging.handlers import TimedRotatingFileHandler
@@ -34,6 +35,9 @@ def main():
 #endregion
 
 #region Google
+
+# Large batches can exceed the 60s HTTP timeout of the Google client
+BATCHSIZE = 10
 
 def authenticate():
     creds = None
@@ -112,15 +116,32 @@ def fetchEvents(calendar):
         logging.error(logMessage)
         sendNotification(CLUBNAMESHORT + ": Gameplan Error", logMessage)
 
+def createBatches(service, calendar_requests, callback):
+    for calendar_id, requestList in calendar_requests.items():
+        for i in range(0, len(requestList), BATCHSIZE):
+            batch = service.new_batch_http_request()
+            for request_id, request in requestList[i:i + BATCHSIZE]:
+                batch.add(request, callback=callback, request_id=request_id)
+            yield calendar_id, batch
+
+def getEventId(calendarId, gameId):
+    # Fixed ID per calendar and game, so that a repeated insert cannot create a duplicate
+    return hashlib.sha256(f"{calendarId}:{gameId}".encode('utf-8')).hexdigest()
+
 def bulkUpdateEvents(games, case='update', clubCalendarId=None):
     service = getGoogleService()
     results = []
     gameMap = {}
     successful_requests = set()
     request_id_to_callback = {}
+    existingEventGames = []
+    eventIdField = 'teamCalendarEventId' if clubCalendarId is None else 'clubCalendarEventId'
 
     def callback(request_id, response, exception):
-        if exception is not None:
+        if case == 'create' and isinstance(exception, HttpError) and exception.resp.status == 409:
+            # Already created by an attempt whose response got lost, or deleted earlier
+            existingEventGames.append(gameMap[request_id])
+        elif exception is not None:
             logMessage = f"An error occurred while creating or updating an event: {exception}"
             logging.error(logMessage)
             sendNotification(CLUBNAMESHORT + ": Gameplan Error", logMessage)
@@ -128,11 +149,10 @@ def bulkUpdateEvents(games, case='update', clubCalendarId=None):
             event_id = response.get('id') if response else None
             results.append({'request_id': request_id, 'status': 'success', 'response': response, 'event_id': event_id})
             game = gameMap[request_id]
-            field = 'teamCalendarEventId' if clubCalendarId is None else 'clubCalendarEventId'
-            updateGameDB(game['id'], field, event_id)
+            updateGameDB(game['id'], eventIdField, event_id)
             successful_requests.add(request_id)
 
-    calendar_batches = {}
+    calendar_requests = {}
 
     for game in games:
         startDateTime = parser.parse(game['date'])
@@ -141,6 +161,7 @@ def bulkUpdateEvents(games, case='update', clubCalendarId=None):
         endDateTime = startDateTime + datetime.timedelta(hours=2)
 
         event = {
+            'status': 'confirmed',  # Restores the event if it was deleted
             'summary': f'{game["league"]} {game["homeTeam"]} vs. {game["awayTeam"]}',
             'location': game['gym'],
             'description': 'SpielNr. ' + game['id'],  # Add this line
@@ -166,19 +187,13 @@ def bulkUpdateEvents(games, case='update', clubCalendarId=None):
 
         calendar_id = game['teamCalendarId'] if clubCalendarId is None else clubCalendarId
 
-        if calendar_id not in calendar_batches:
-            calendar_batches[calendar_id] = service.new_batch_http_request()
-
         if case == 'update':
-            if clubCalendarId is None:
-                calendar_batches[calendar_id].add(service.events().patch(calendarId=game['teamCalendarId'], eventId=game['teamCalendarEventId'], body=event), callback=callback, request_id=request_id)
-            else:
-                calendar_batches[calendar_id].add(service.events().patch(calendarId=clubCalendarId, eventId=game['clubCalendarEventId'], body=event), callback=callback, request_id=request_id)
+            request = service.events().patch(calendarId=calendar_id, eventId=game[eventIdField], body=event)
         elif case == 'create':
-            if clubCalendarId is None:
-                calendar_batches[calendar_id].add(service.events().insert(calendarId=game['teamCalendarId'], body=event), callback=callback, request_id=request_id)
-            else:
-                calendar_batches[calendar_id].add(service.events().insert(calendarId=clubCalendarId, body=event), callback=callback, request_id=request_id)
+            event['id'] = getEventId(calendar_id, game['id'])
+            request = service.events().insert(calendarId=calendar_id, body=event)
+
+        calendar_requests.setdefault(calendar_id, []).append((request_id, request))
 
         request_id_to_callback[request_id] = callback
 
@@ -190,7 +205,7 @@ def bulkUpdateEvents(games, case='update', clubCalendarId=None):
             logging.error(f"AttributeError during batch execution for calendar ID {calendar_id}: {e}")
             raise
 
-    for calendar_id, batch in calendar_batches.items():
+    for calendar_id, batch in createBatches(service, calendar_requests, callback):
         try:
             execute_batch(batch, calendar_id)
             # Remove successful requests from the batch
@@ -202,6 +217,12 @@ def bulkUpdateEvents(games, case='update', clubCalendarId=None):
             logging.error(logMessage)
             sendNotification(CLUBNAMESHORT + ": Gameplan Error", logMessage)
 
+    if existingEventGames:
+        for game in existingEventGames:
+            calendar_id = game['teamCalendarId'] if clubCalendarId is None else clubCalendarId
+            game[eventIdField] = getEventId(calendar_id, game['id'])
+        results.extend(bulkUpdateEvents(existingEventGames, 'update', clubCalendarId))
+
     return results
 
 def fetchCalendarEvents(loadedCalendars):
@@ -210,6 +231,8 @@ def fetchCalendarEvents(loadedCalendars):
     for calendar in loadedCalendars:
         events = fetchEvents(calendar)
         if events != None:
+            for event in events:
+                event['calendarId'] = calendar['googleCalendarId']
             allEvents.extend(events)
             fetchedCalendarIds.add(calendar['googleCalendarId'])
 
@@ -257,7 +280,9 @@ def bulkDeleteCalendarEvents(games, clubCalendarId=None):
     request_id_to_callback = {}
 
     def callback(request_id, response, exception):
-        if exception is not None:
+        # 410: already deleted by an attempt whose response got lost
+        alreadyDeleted = isinstance(exception, HttpError) and exception.resp.status == 410
+        if exception is not None and not alreadyDeleted:
             logMessage = f"An error occurred while deleting an event: {exception}"
             logging.error(logMessage)
             sendNotification(CLUBNAMESHORT + ": Gameplan Error", logMessage)
@@ -269,7 +294,7 @@ def bulkDeleteCalendarEvents(games, clubCalendarId=None):
             successful_requests.add(request_id)
 
     # Group games by calendar ID
-    calendar_batches = {}
+    calendar_requests = {}
 
     for game in games:
         # Generate a unique request_id for each game
@@ -279,13 +304,9 @@ def bulkDeleteCalendarEvents(games, clubCalendarId=None):
 
         calendar_id = game['teamCalendarId'] if clubCalendarId is None else clubCalendarId
 
-        if calendar_id not in calendar_batches:
-            calendar_batches[calendar_id] = service.new_batch_http_request()
-
-        if clubCalendarId is None:
-            calendar_batches[calendar_id].add(service.events().delete(calendarId=game['teamCalendarId'], eventId=game['teamCalendarEventId']), callback=callback, request_id=request_id)
-        else:
-            calendar_batches[calendar_id].add(service.events().delete(calendarId=clubCalendarId, eventId=game['clubCalendarEventId']), callback=callback, request_id=request_id)
+        eventId = game['teamCalendarEventId'] if clubCalendarId is None else game['clubCalendarEventId']
+        request = service.events().delete(calendarId=calendar_id, eventId=eventId)
+        calendar_requests.setdefault(calendar_id, []).append((request_id, request))
 
         request_id_to_callback[request_id] = callback
 
@@ -298,7 +319,7 @@ def bulkDeleteCalendarEvents(games, clubCalendarId=None):
             raise
 
     # Execute each batch request separately
-    for calendar_id, batch in calendar_batches.items():
+    for calendar_id, batch in createBatches(service, calendar_requests, callback):
         try:
             execute_batch(batch, calendar_id)
             # Remove successful requests from the batch
@@ -337,6 +358,7 @@ def updateGames(club=None):
         'perspective': 'de_default'
     }
 
+    conn = None
     try:
         response = requests.post(url, data=data, params=params)
 
@@ -439,7 +461,8 @@ def updateGames(club=None):
         logging.error(logMessage)
         sendNotification(CLUBNAMESHORT + ": Gameplan Error", logMessage)
     finally:
-        conn.close()
+        if conn:
+            conn.close()
         logging.debug(f"Database connection closed for club {club['clubId']}")
 
 def checkGames():
@@ -447,6 +470,7 @@ def checkGames():
     loadedCalendars = loadCalendars() or []
     calendarEvents, fetchedCalendarIds = fetchCalendarEvents(loadedCalendars)
     eventsById = {event['id']: event for event in calendarEvents}
+    eventIdsByGame = {(event['calendarId'], event.get('description')): event['id'] for event in calendarEvents}
     clubCalendarId = loadCalendar('isClubCalendar', 1)['googleCalendarId']
     
     createdClubGamesCount = 0
@@ -486,6 +510,14 @@ def checkGames():
                 logging.warning(f"Game with id {game['id']} has no date set. No Event exists for this game.")
                 unchangedClubGamesCount += 1
             continue
+
+        # Reuse events that exist in the calendar but were never saved in the database
+        for field, calendarId in (('clubCalendarEventId', clubCalendarId), ('teamCalendarEventId', game['teamCalendarId'])):
+            existingEventId = eventIdsByGame.get((calendarId, 'SpielNr. ' + game['id']))
+            if game[field] == None and existingEventId != None:
+                logging.info(f"Reusing existing event {existingEventId} for game {game['id']}")
+                updateGameDB(game['id'], field, existingEventId)
+                game[field] = existingEventId
 
         if game['clubCalendarEventId'] == None:
             clubGamesToCreate.append(game)
@@ -638,6 +670,7 @@ def updateCalendars():
     shareCalendars()
 
 def createCalendarDB(league=None, isClubCalendar=False):
+    conn = None
     if not os.path.exists(CALENDARDBPATH):
         try:
             conn = sqlite3.connect(CALENDARDBPATH)
